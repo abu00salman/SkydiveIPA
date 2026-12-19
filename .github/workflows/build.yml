@@ -1,0 +1,77 @@
+name: Build IPA
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/build.yml]
+  workflow_dispatch:
+  schedule:
+    - cron: '17 5 * * *'
+permissions:
+  contents: read
+concurrency: skydive-build
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+    steps:
+      - id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha=$(git ls-remote --exit-code https://github.com/JuanQuenga/skydive-ios.git refs/heads/main | cut -f1)
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$GITHUB_EVENT_NAME" != schedule ]] || ! gh release view "ios-$sha" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          fi
+  build:
+    needs: check
+    if: needs.check.outputs.sha != ''
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: JuanQuenga/skydive-ios
+          ref: ${{ needs.check.outputs.sha }}
+          persist-credentials: false
+      - name: Build and test
+        run: |
+          brew install xcodegen ripgrep
+          if ! command -v rustup; then
+            brew install rustup
+            export PATH="$(brew --prefix rustup)/bin:$HOME/.cargo/bin:$PATH"
+          fi
+          sed 's/com.example.celluse/com.abu00salman.skydive/' Config/Local.xcconfig.example > Config/Local.xcconfig
+          bash Scripts/build-macos.sh
+          mkdir dist
+          cp .build/cell-use-demo-unsigned.ipa dist/Skydive-Unsigned.ipa
+          unzip -tq dist/Skydive-Unsigned.ipa
+          zip -qr dist/Notices.zip LICENSE NOTICE THIRD_PARTY_NOTICES.md Licenses
+          cd dist
+          shasum -a 256 *.ipa > SHA256.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Skydive
+          path: dist/
+          if-no-files-found: error
+  publish:
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          name: Skydive
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.check.outputs.sha }}
+        run: |
+          sha256sum -c SHA256.txt
+          tag="ios-$SHA"
+          if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Already released. New build available in Actions artifacts."
+            exit 0
+          fi
+          gh release create "$tag" Skydive-Unsigned.ipa SHA256.txt Notices.zip -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Skydive · ${SHA:0:8} · Unsigned" --notes "Unsigned iOS 27 debug build by iRaMzi. Requires signing with Network Extensions. Source https://github.com/JuanQuenga/skydive-ios/tree/$SHA"
